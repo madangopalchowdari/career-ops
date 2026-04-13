@@ -62,7 +62,11 @@
     "build:dashboard": "node build-dashboard.mjs",
     "serve:dashboard": "cd dashboard && go run . --path ..",
     "postinstall": "npx playwright install chromium --with-deps || npx playwright install chromium --with-deps",
-    "manifesto": "node manifesto.mjs"
+    "manifesto": "node manifesto.mjs",
+    "outreach": "node outreach.mjs",
+    "outreach:send": "node send-outreach.mjs",
+    "outreach:login": "node send-outreach.mjs --login",
+    "outreach:query": "node outreach-query-gen.mjs"
   },
   "keywords": [
     "ai",
@@ -90,6 +94,7 @@
   "license": "MIT",
   "dependencies": {
     "@google/generative-ai": "^0.24.1",
+    "better-sqlite3": "^12.9.0",
     "dotenv": "^17.0.0",
     "js-yaml": "^4.1.1",
     "playwright": "1.62.1"

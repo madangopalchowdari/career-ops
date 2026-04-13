@@ -96,6 +96,10 @@ data/model-blacklist.json
 *.mov
 *.mp4
 
+# Outreach pipeline
+outreach-chrome/
+data/outreach.db
+
 # CLI-specific local config
 .claude/settings.local.json
 .claude/memory/
