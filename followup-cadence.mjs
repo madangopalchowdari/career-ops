@@ -13,24 +13,46 @@
 
 import { readFileSync, existsSync } from 'fs';
 import { join, dirname, relative, sep } from 'path';
-import { fileURLToPath, pathToFileURL } from 'url';
-import yaml from 'js-yaml';
-import { resolveColumns, parseTrackerRow } from './tracker-parse.mjs';
+import { fileURLToPath } from 'url';
+import { loadYaml } from './lib/yaml-document.mjs';
+import { loadCanonicalStates, foldStatusInput, stripStatusDecoration } from './tracker-utils.mjs';
+import { resolveColumns, parseTrackerRow, firstLinkTarget } from './tracker-parse.mjs';
+import { getCareerOpsRoot, getProfilePath, resolveTrackerPath } from './path-resolver.mjs';
+import { localToday } from './lib/local-today.mjs';
+import { flagValue, validateFlags } from './lib/cli-flags.mjs';
+import { isMainModule } from './lib/is-main-module.mjs';
+import { parseStatusLog, foldObservations } from './funnel-velocity.mjs';
 
-const CAREER_OPS = dirname(fileURLToPath(import.meta.url));
-const APPS_FILE = existsSync(join(CAREER_OPS, 'data/applications.md'))
-  ? join(CAREER_OPS, 'data/applications.md')
-  : join(CAREER_OPS, 'applications.md');
-const FOLLOWUPS_FILE = join(CAREER_OPS, 'data/follow-ups.md');
-const PROFILE_FILE = process.env.CAREER_OPS_PROFILE || join(CAREER_OPS, 'config/profile.yml');
+// templates/states.yml is System Layer — resolved from the codebase, not from
+// the user's data root (#3500).
+const CODEBASE_ROOT = dirname(fileURLToPath(import.meta.url));
+const CAREER_OPS = getCareerOpsRoot();
+const APPS_FILE = resolveTrackerPath(CAREER_OPS);
+
+const FOLLOWUPS_FILE = process.env.CAREER_OPS_FOLLOWUPS || join(CAREER_OPS, 'data/follow-ups.md');
+const STATUS_LOG_FILE = join(dirname(APPS_FILE), 'status-log.tsv');
+const PROFILE_FILE = getProfilePath();
 
 
 // --- CLI args ---
 const args = process.argv.slice(2);
 const summaryMode = args.includes('--summary');
 const overdueOnly = args.includes('--overdue-only');
-const appliedDaysIdx = args.indexOf('--applied-days');
-const appliedDaysOverride = appliedDaysIdx !== -1 ? parseInt(args[appliedDaysIdx + 1], 10) : null;
+// flagValue (not indexOf) so `--applied-days=10` is honored too — indexOf()
+// can't see the `=` form and used to silently discard it, falling back to the
+// default cadence for a value the caller did supply (#2401/#2402 defect class).
+const appliedDaysRaw = flagValue(args, '--applied-days');
+
+// Whole-string match, not a bare parseInt: parseInt('1.5', 10) is 1 and
+// parseInt('10days', 10) is 10 — both truncate a bad value into a plausible
+// one instead of rejecting it, which is the exact silent-wrong-answer shape
+// this file is being fixed to close. Exported so a value's actual numeric
+// effect can be asserted directly, rather than only "the CLI didn't error".
+const APPLIED_DAYS_RE = /^\d+$/;
+export function parseAppliedDaysOverride(raw) {
+  return raw !== undefined && APPLIED_DAYS_RE.test(raw) ? positiveInteger(raw) : null;
+}
+const appliedDaysOverride = parseAppliedDaysOverride(appliedDaysRaw);
 
 // --- Cadence config ---
 export const DEFAULT_CADENCE = {
@@ -40,6 +62,7 @@ export const DEFAULT_CADENCE = {
   responded_initial: 1,
   responded_subsequent: 3,
   interview_thankyou: 1,
+  interview_followups: true,
 };
 
 const PROFILE_CADENCE_KEYS = {
@@ -52,15 +75,19 @@ const PROFILE_CADENCE_KEYS = {
 };
 
 function positiveInteger(value) {
-  const parsed = Number.parseInt(value, 10);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+  if (typeof value === 'string') {
+    value = value.trim();
+    if (!/^\+?\d+$/.test(value)) return null;
+    value = Number(value);
+  }
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
 export function loadProfileCadence(profilePath = PROFILE_FILE) {
   if (!profilePath || !existsSync(profilePath)) return {};
   let raw;
   try {
-    raw = yaml.load(readFileSync(profilePath, 'utf-8')) || {};
+    raw = loadYaml(readFileSync(profilePath, 'utf-8')) || {};
   } catch {
     return {};
   }
@@ -70,7 +97,22 @@ export function loadProfileCadence(profilePath = PROFILE_FILE) {
     const parsed = positiveInteger(source[profileKey]);
     if (parsed !== null) cadence[cadenceKey] = parsed;
   }
+  if (typeof source.interview_followups === 'boolean') {
+    cadence.interview_followups = source.interview_followups;
+  }
   return cadence;
+}
+
+// follow_ups.enabled: false in the profile turns the follow-up features off.
+// Anything else, including a missing or unreadable profile, keeps them on, so
+// an install that never set the key behaves exactly as before.
+export function loadFollowupsEnabled(profilePath = PROFILE_FILE) {
+  if (!profilePath || !existsSync(profilePath)) return true;
+  try {
+    return loadYaml(readFileSync(profilePath, 'utf-8'))?.follow_ups?.enabled !== false;
+  } catch {
+    return true;
+  }
 }
 
 export function resolveCadenceConfig({ profilePath = PROFILE_FILE, appliedDays = appliedDaysOverride } = {}) {
@@ -82,36 +124,67 @@ export function resolveCadenceConfig({ profilePath = PROFILE_FILE, appliedDays =
 
 const CADENCE = resolveCadenceConfig();
 
-// --- Status normalization (mirrors verify-pipeline.mjs) ---
-const ALIASES = {
-  'evaluada': 'evaluated', 'condicional': 'evaluated', 'hold': 'evaluated',
-  'evaluar': 'evaluated', 'verificar': 'evaluated',
-  'aplicado': 'applied', 'enviada': 'applied', 'aplicada': 'applied',
-  'applied': 'applied', 'sent': 'applied',
-  'respondido': 'responded',
-  'entrevista': 'interview',
-  'oferta': 'offer',
-  // Hired aliases from templates/states.yml — without these, an "Accepted" or
-  // "Contratado" row normalizes to itself, so stats/funnel/company-history
-  // consumers looking for 'hired' silently drop the best outcome in the tracker.
-  'contratado': 'hired', 'contratada': 'hired', 'accepted': 'hired', 'accept': 'hired',
-  'rechazado': 'rejected', 'rechazada': 'rejected',
-  'descartado': 'discarded', 'descartada': 'discarded',
-  'cerrada': 'discarded', 'cancelada': 'discarded',
-  'no aplicar': 'skip', 'no_aplicar': 'skip', 'monitor': 'skip', 'geo blocker': 'skip',
-};
+// --- Status normalization ---
+//
+// DERIVED from templates/states.yml, not a hand-copy of it. The map that used
+// to live here was already missing every Turkish spelling the Go dashboard
+// recognises, so the same tracker row normalized three different ways: the TUI
+// read `Mülakat` as `interview`, this file left it as `mülakat` (matching no
+// ACTIONABLE/ADVANCED set, so the row silently vanished from the funnel), and
+// the web rejected it outright on writeback. tracker-utils already exposes the
+// loader for exactly this — its docstring says "a new state or alias lands in
+// one file and every consumer follows" — it just had no consumer here (#2704).
+//
+// Cached per process: these are short-lived CLI runs, so a single read is
+// correct. A long-running consumer must NOT copy this pattern — see #2590,
+// where caching states.yml for a server's lifetime pinned a stale roster.
+let aliasMapCache = null;
 
-const ACTIONABLE_STATUSES = ['applied', 'responded', 'interview'];
+/** alias/id/label (lowercased) → canonical lowercase id, from states.yml. */
+function statusAliasMap() {
+  if (aliasMapCache) return aliasMapCache;
+  const map = new Map();
+  try {
+    for (const st of loadCanonicalStates(join(CODEBASE_ROOT, 'templates', 'states.yml'))) {
+      const id = st.id.toLowerCase();
+      map.set(foldStatusInput(id), id);
+      if (st.label) map.set(foldStatusInput(st.label), id);
+      for (const a of st.aliases) map.set(foldStatusInput(a), id);
+    }
+  } catch (err) {
+    // A missing/malformed states.yml is a broken install. Degrade to
+    // identity-normalization rather than resurrecting a hardcoded table: a
+    // fallback copy is the same copy in disguise and drifts the same way.
+    // Report it, though — degrading silently is what hid #3500, and here it
+    // costs every localized status its place in the funnel.
+    console.error(`[followup-cadence] cannot read canonical states from templates/states.yml: ${err.message}`);
+    return (aliasMapCache = new Map());
+  }
+  return (aliasMapCache = map);
+}
+
+const ACTIONABLE_STATUSES = ['applied', 'responded', 'assessment', 'interview'];
 
 export function normalizeStatus(raw) {
-  const clean = raw.replace(/\*\*/g, '').trim().toLowerCase()
-    .replace(/\s+\d{4}-\d{2}-\d{2}.*$/, '').trim();
-  return ALIASES[clean] || clean;
+  // foldStatusInput, not a bare toLowerCase: JS lowercases the Turkish dotted
+  // capital `İ` to `i` + U+0307 and the mark survives, so every all-caps
+  // Turkish row missed every alias (#2704 review).
+  // stripStatusDecoration, not a local date regex: the one here only knew a
+  // space before the date, so an `Applied (2026-01-02)` row matched no state.
+  const clean = foldStatusInput(stripStatusDecoration(raw));
+  return statusAliasMap().get(clean) || clean;
 }
 
 // --- Date helpers ---
 function today() {
-  return new Date(new Date().toISOString().split('T')[0]);
+  // LOCAL calendar day, UTC midnight anchor. toISOString() gives the UTC DAY,
+  // so west of Greenwich an evening run answered "today" with tomorrow and
+  // every daysSinceApp came out one high — the follow-up came due a day early
+  // (#3070). Same fix as followup-seed (#2765) and set-status (#2932).
+  //
+  // The arithmetic below is unchanged: parseDate() still anchors at UTC
+  // midnight, so only WHICH day this is moves.
+  return new Date(localToday());
 }
 
 export function parseDate(dateStr) {
@@ -137,6 +210,30 @@ export function parseDate(dateStr) {
 // silently fell back to the evaluation date — the exact wrong-age failure this
 // lookup exists to prevent. The leading \b still refuses "reapplied".
 //
+// A bounded gap between "applied" and the date covers the channel phrasing
+// career-ops' own apply modes write -- "Applied via Ashby 2026-08-31",
+// "Applied on 2026-08-25 via Ashby" -- which the original adjacent-only match
+// missed entirely, silently degrading to the evaluation-date fallback on the
+// exact notes this project generates (#4084). Bounded to 40 chars total and
+// unable to cross a sentence boundary (`.`/`;`/`?`/`!`) or a line break so it
+// cannot reach into a neighbouring sentence or a different requisition's
+// date; the clause model below reuses the same source, so what counts as a
+// date there cannot drift from what this one actually matches.
+//
+// The {0,39} quantifier, not {0,40}: the mandatory separator right after it
+// is part of the gap too, so the true maximum distance between "applied" and
+// the date is quantifier-plus-one. Two CodeRabbit rounds on #4143:
+//   - `?`/`!` join `.`/`;` as sentence boundaries the gap cannot cross --
+//     "Applied? 2026-08-31" no longer reaches a foreign date.
+//   - The mandatory separator is [^\S\r\n\u2028\u2029] (whitespace that is
+//     not itself a line terminator), not \s: \s matches \r/\n/U+2028/U+2029
+//     the same as a space, so "Applied via Ashby\n2026-08-31" would have
+//     matched even with the gap itself excluding line terminators -- the
+//     separator character is the one place a line break could still sneak
+//     through.
+const APPLIED_DATE_SOURCE = String.raw`\bapplied\b[^.;?!|\r\n\u2028\u2029]{0,39}?[^\S\r\n\u2028\u2029]~?(\d{4}-\d{2}-\d{2})(?![\w-])`;
+const APPLIED_DATE_RE = new RegExp(APPLIED_DATE_SOURCE, 'gi');
+
 // The trailing (?![\w-]) is the mirror of that leading \b: without it a
 // malformed value ("2026-06-091", "2026-06-09-2026-06-10") is truncated to a
 // plausible-looking date and then reported as a *measured* apply date. That is
@@ -160,14 +257,366 @@ export function parseDate(dateStr) {
 //     row must not fail a whole report.
 //
 // @param {string} notes
-// @param {{requireValidCalendarDate?: boolean}} [options]
+// @param {{requireValidCalendarDate?: boolean, requireExactDate?: boolean, requireUnambiguousDate?: boolean}} [options]
 export function parseAppliedDate(notes, options = {}) {
   if (!notes) return null;
   const validateCalendar = options.requireValidCalendarDate === true;
-  for (const m of String(notes).matchAll(/\bapplied\s+~?(\d{4}-\d{2}-\d{2})(?![\w-])/gi)) {
-    if (!validateCalendar || isRealCalendarDate(m[1])) return m[1];
+  const text = String(notes);
+
+  // Every SYNTACTIC match, impossible days included. Attribution runs over all
+  // of them and `validateCalendar` applies only to what may be returned, below.
+  // Filtering here instead hid an impossible date from the clause model, which
+  // then read the clause citing it as undated -- so "row 51 applied 2026-02-30;
+  // Applied 2026-06-17" carried row 51's scope into the next clause and
+  // discarded a valid own date, reporting the note as stating no date at all.
+  // A typo in a citation is still the citation's; it must not cost this row its
+  // own measured date.
+  const matches = [];
+  for (const m of text.matchAll(APPLIED_DATE_RE)) {
+    matches.push({ date: m[1], index: m.index, end: m.index + m[0].length, approximate: m[0].endsWith(`~${m[1]}`) });
   }
+  if (matches.length === 0) return null;
+
+  // Drop dates that belong to a DIFFERENT row before choosing. Notes routinely
+  // cite a sibling requisition's timeline for context — "#154 is already live
+  // in the same ATS (applied 2026-08-04)" — and that citation reads exactly
+  // like this row's own apply date to a positional scan (#2607). The citation
+  // is as often written in prose ("...(row 51, 4.6/5)"), and it can sit before,
+  // inside or after the match it belongs to, so attribution is decided by the
+  // clause model below rather than by scanning outward from each date (#4953).
+  const cited = citedDateOffsets(text, matches, options.requireUnambiguousDate === true);
+  const own = matches.filter(m => !cited.has(m.index)
+    && (!validateCalendar || isRealCalendarDate(m.date)));
+
+  // First-wins is preserved among a row's OWN dates: a later status date must
+  // not displace the submission date (see the fixture in test-all.mjs).
+  // Cross-reference filtering is orthogonal to that ordering rule.
+  // Certainty belongs to the selected own mention, not another date in the
+  // note. An estimated first date must not fall through to a later exact one.
+  if (own.length > 0) return options.requireExactDate && own[0].approximate ? null : own[0].date;
+
+  // Every apply-date in the note belongs to another row, so this note does not
+  // state when THIS row was submitted. Returning null is the honest answer —
+  // the alternative is reporting a real but foreign date as
+  // `appDateSource: 'notes'`, i.e. measured, which is precisely the failure the
+  // header comment warns about.
+  //
+  // Both consumers degrade to a LABELLED evaluation-date fallback:
+  // resolveAppliedDate below reports `appDateSource: 'evaluation-date-fallback'`,
+  // and followup-seed.mjs reports `appDateSource: 'evaluation-date'`. That was
+  // not true when this was written — seed fell through to today(), unlabelled,
+  // which made an old application look new and silently reset its follow-up
+  // clock. #2607 changed seed's fallback so the claim below actually holds.
   return null;
+}
+
+// --- Which apply-date belongs to THIS row ---------------------------------
+//
+// Notes routinely cite a SIBLING requisition's timeline for context, and that
+// citation reads exactly like this row's own date to a positional scan (#2607).
+// The job here is attribution: for each "applied YYYY-MM-DD" in a note, decide
+// whether it is this row's or a cited row's.
+//
+// This was first done with a lookback window plus a set of scope rules, then
+// with a lookback, a forward bracket scan, and more scope rules (#4953). Two
+// review rounds found fourteen genuine misattributions between them, because
+// every new rule interacted with the others: a rule about semicolons had to
+// know about brackets, a rule about brackets had to know where a clause ended,
+// and a date could be claimed by a pointer the other direction's rule had
+// already dismissed. Patching that converges slowly, if at all.
+//
+// So attribution is now ONE pass over a single model:
+//
+//   1. The note is split into CLAUSES on a sentence break, `;`, `|` or a line
+//      break -- the separators this Notes column actually uses.
+//   2. Inside a clause, each "applied ... date" match owns a SEGMENT running
+//      from its own "applied" to the next one (or the clause's end).
+//   3. Every row pointer in the clause is attributed to exactly one date (see
+//      pointerOwner below), and that date is the cited row's, not this row's.
+//   4. ONE cross-clause rule: an undated pointer's subject carries into the
+//      next clause, and only across a `;` or `|`.
+//
+// Everything the old scope rules expressed falls out of that, which is the
+// point: there is one place where attribution is decided, so a new case is a
+// new test rather than a new rule.
+//
+// The two failure directions are not symmetric, and the module's original
+// doctrine is that a tie goes to "cited": a false positive degrades to a date
+// LABELLED as not-measured, while a false negative reports another row's date
+// as this row's MEASURED one. That holds for genuinely ambiguous notes. It is
+// not a licence to drop a date a reader would call unambiguous -- see the
+// `pointerOwner` and carry notes for the two places that distinction decides.
+
+// The spellings of a row pointer. `#NNN` was the only one the guard knew, and
+// notes name a sibling in prose at least as often -- "(row 51, 4.6/5)".
+//
+// The WORD is the discriminator for the prose form, and that is what makes it
+// safe: a bare number after a bare word is NOT a pointer, because "Req 1311",
+// "job 88214" and "posting 4001" are this row's own ATS identifier. Requiring
+// the literal word needs no label exemption of the kind `#NNN` needs.
+//
+// `\b` before the word, so "arrow 51" and "narrow 51" cannot match; the digit
+// run is bounded to 4, since a tracker `#` is 1-4 digits; and the trailing
+// guard refuses the YEAR of an ISO date, which `\b` alone accepts -- without it
+// "Data entry 2026-08-05" matched "entry 2026". It rejects only a full date
+// continuation, so "row 51-52" is still a pointer.
+const ROW_WORD_REF = String.raw`\b(?:rows?|entr(?:y|ies))[\s:]*#?\s*\d{1,4}\b(?!-\d{2}-\d{2})`;
+const CROSS_REF_TOKEN_RE = new RegExp(String.raw`(?<![\w-])#\d+\b|${ROW_WORD_REF}`, 'gi');
+
+// A `#NNN` immediately preceded by a req/job/posting/reference label is an ATS
+// identifier for THIS row, not a pointer at another tracker row. Anchored at the
+// end so it only matches a label sitting directly before the `#`, and the
+// separator excludes `.!?` so a sentence boundary cannot be swallowed into it.
+// Same vocabulary as tracker-parse.mjs's REQ_NUMBER_RE (used by merge-tracker.mjs), which reads the same
+// Notes column.
+const REQ_LABELLED_HASH_RE = /\b(?:(?:requisition|req|job|posting|ref(?:erence)?)(?:\s*(?:id|number|no\.?))?|jr|r_)[\s:_-]*$/i;
+
+// Clause boundaries. A sentence break needs trailing whitespace, so "4.6/5" and
+// "e.g." are not boundaries; `;` and `|` never appear inside numbers or
+// abbreviations, so they stand alone, and a hand-typed note writes ";applied"
+// as readily as "; applied".
+//
+// `soft` (`;`/`|`) is the only boundary a pointer's subject can carry across --
+// a semicolon joins independent clauses within one sentence, so the subject
+// survives it. A sentence break or a line break is `hard` and always ends it.
+const CLAUSE_SPLIT_RE = /[.!?]\s|[;|]|[\r\n\u2028\u2029]+/g;
+
+function splitClauses(text) {
+  const clauses = [];
+  let start = 0;
+  let sepBefore = null;
+  CLAUSE_SPLIT_RE.lastIndex = 0;
+  let m = CLAUSE_SPLIT_RE.exec(text);
+  while (m !== null) {
+    clauses.push({ start, end: m.index, sepBefore });
+    sepBefore = /^[;|]$/.test(m[0]) ? 'soft' : 'hard';
+    start = m.index + m[0].length;
+    m = CLAUSE_SPLIT_RE.exec(text);
+  }
+  clauses.push({ start, end: text.length, sepBefore });
+  return clauses;
+}
+
+// Where an UNFINISHED bracket group starts within [from, to), or -1.
+//
+// Everything from there to the end of the clause is ignored when looking for
+// pointers: an unterminated aside is not a citation, so
+// "Applied 2026-11-20 (compare with row 51" keeps its date. Depth-matched, so a
+// nested group does not end the outer one early -- scanning for the first `)`
+// read "(via Ashby (US), row 51)" as closing after "US" and missed the pointer.
+function unclosedGroupStart(text, from, to) {
+  const stack = [];
+  for (let i = from; i < to; i += 1) {
+    const ch = text[i];
+    if (ch === '(' || ch === '[') stack.push(i);
+    else if ((ch === ')' || ch === ']') && stack.length > 0) stack.pop();
+  }
+  return stack.length > 0 ? stack[0] : -1;
+}
+
+// Where the bracket group that `at` sits in ends within [from, to), or -1 when
+// `at` is not inside one. The offset just past the closing bracket, so it can
+// be compared with a date's offset directly.
+//
+// The group rather than the pointer, because direction is a property of the
+// whole aside: "(row 51, row 52) applied 2026-09-20" has two pointers in one
+// group, and measuring from each pointer gave them opposite directions --
+// "row 51" read the comma before "row 52" as the end of an appositive while
+// "row 52" sat against the verb. One group, one reading.
+//
+// The INNERMOST group containing it, which is that same group: an enclosing
+// one is somebody else's punctuation, and reading from it let any wrapper
+// change the answer -- parenthesising a whole note turned
+// "(Applied 2026-09-20 elsewhere (row 51), applied 2026-11-20 here)" into a
+// forward read, so the sibling's September came back as this row's date while
+// the bare note answered November. Pointers that share a group still share
+// their innermost one, so one direction per group survives.
+function bracketGroupEnd(text, from, to, at) {
+  let depth = 0;
+  let depthAt = -1;
+  for (let i = from; i < to; i += 1) {
+    const ch = text[i];
+    if (ch === '(' || ch === '[') {
+      depth += 1;
+    } else if ((ch === ')' || ch === ']') && depth > 0) {
+      if (depth === depthAt) return i + 1;
+      depth -= 1;
+    }
+    if (i === at) {
+      if (depth === 0) return -1;
+      depthAt = depth;
+    }
+  }
+  return -1;
+}
+
+// The row pointers in [from, to), with absolute offsets.
+function pointersIn(text, from, to) {
+  const unclosed = unclosedGroupStart(text, from, to);
+  const limit = unclosed === -1 ? to : unclosed;
+  const scope = text.slice(from, limit);
+  const found = [];
+  for (const m of scope.matchAll(CROSS_REF_TOKEN_RE)) {
+    const at = from + m.index;
+    // The lookbehind cannot see past the slice, so a token on the scope's first
+    // character is checked against the original note. Applies to the word form
+    // too: a scope starting mid-word would let `\b` assert at offset 0 and read
+    // "arrow 51" as "row 51".
+    if (m.index === 0 && /[\w-]/.test(text[from - 1] ?? '')) continue;
+    // Only `#NNN` can be an ATS identifier for this row. "Req #1311 - applied
+    // 2026-08-06" is this row's own posting id followed by this row's own date,
+    // and reading it as a citation would discard a genuine date. The label
+    // vocabulary is the one merge-tracker.mjs already recognises in this same
+    // Notes column, kept in sync by being written the same way rather than
+    // imported -- merge-tracker's regex also captures the id itself.
+    if (m[0].startsWith('#') && REQ_LABELLED_HASH_RE.test(text.slice(from, at))) continue;
+    const groupEnd = bracketGroupEnd(text, from, limit, at);
+    found.push({ index: at, text: m[0], bracketed: groupEnd !== -1, groupEnd });
+  }
+  return found;
+}
+
+// Which date in this clause a pointer is citing, or null if it cites none.
+//
+// An UNBRACKETED pointer is the subject of the "applied" that follows it:
+// "row 51 (other Staff req, applied 2026-09-20)", "#154 Sr PM (applied
+// 2026-08-04)". That also settles a pointer sitting between two dates, which is
+// the reading a comma cannot separate: in "Applied 2026-11-20 and row 51
+// applied 2026-09-20" the pointer is the subject of the second "applied", so
+// November stays this row's. With no date after it, it cites nothing --
+//
+//   "APPLIED 2026-11-13 via the Ashby form (...), same day as #267"
+//        prose commentary COMPARING this submission with a sibling's. The date
+//        is this row's own, and citing it discards a real measured date. Found
+//        on a real tracker row by replaying the model over it.
+//
+// A BRACKETED pointer is an appositive, so it attaches BACKWARD: it cites the
+// segment it sits in or just after, and only a pointer with no segment before
+// it reaches forward ("Applied to their other req (row 51) on 2026-09-20" is
+// inside September's own segment, so backward and forward agree there).
+//
+//   "applied 2026-09-20 to their other Staff req (row 51, 4.6/5)"
+//        the shape the guard exists for: an aside on the clause just read.
+//
+//   "Applied 2026-09-20 elsewhere (row 51), applied 2026-11-20 here"
+//        the same aside with a second application after it. Letting the
+//        following date claim the pointer cited November and returned the
+//        sibling's September as this row's measured date.
+//
+// Direction, not distance, is what the two differ by, so the rule is which way
+// a bracket faces rather than how far a scan may run.
+function pointerOwner(text, pointer, dates) {
+  // Inside an "applied ... date" span, the pointer names what that application
+  // was for, so it owns that date whatever its form or punctuation.
+  const containing = dates.find(d => pointer.index >= d.index && pointer.index < d.end);
+  if (containing) return containing;
+
+  const following = dates.find(d => d.index > pointer.index) ?? null;
+
+  // Past the end of a span, a bracketed appositive attaches backward -- in the
+  // WORD form only. Nobody writes "row 51" for a requisition, but a bare
+  // "(#1311)" after a date routinely IS this row's own posting id, and citing
+  // it discards a real measured date.
+  if (pointer.bracketed && !pointer.text.startsWith('#')) {
+    // Unless its own closing bracket is all that stands between it and the next
+    // application, in which case it is that application's SUBJECT rather than
+    // an aside on the one before: an appositive is closed off by punctuation,
+    // a subject sits against its verb. That is the whole difference between
+    //   "Applied 2026-09-20 elsewhere (row 51), applied 2026-11-20 here"
+    //   "Applied 2026-11-20 and (row 51) applied 2026-09-20"
+    // which read the opposite ways round and are otherwise identical: a
+    // bracketed pointer with a segment on either side of it.
+    // Measured from the end of the GROUP, so every pointer inside one bracket
+    // reads the same way. A date inside the group is the group's own, which is
+    // the subject reading too: "(row 51 applied 2026-09-20)".
+    //
+    // The gap may contain the closing brackets of ENCLOSING groups, since those
+    // are not punctuation this aside chose: "((row 51)) applied 2026-09-20"
+    // leaves a `)` to climb out of before reaching the verb. Nothing else
+    // passes -- a comma, prose, or a further group opening in the gap all mean
+    // the pointer is not sitting against that verb.
+    const subjectOfFollowing = following !== null
+      && (following.index < pointer.groupEnd
+        || /^[)\]\s]*$/.test(text.slice(pointer.groupEnd, following.index)));
+    if (!subjectOfFollowing) {
+      const preceding = dates.filter(d => d.index < pointer.index).pop();
+      if (preceding) return preceding;
+    }
+  }
+
+  return following;
+}
+
+// The apply-dates in `text` that are being cited about ANOTHER row, as a Set of
+// their offsets.
+function citedDateOffsets(text, matches, requireUnambiguousDate = false) {
+  const cited = new Set();
+  const clauses = splitClauses(text).map(c => ({
+    ...c,
+    dates: matches.filter(m => m.index >= c.start && m.index < c.end),
+    pointers: pointersIn(text, c.start, c.end),
+  }));
+
+  for (let i = 0; i < clauses.length; i += 1) {
+    const clause = clauses[i];
+
+    for (const pointer of clause.pointers) {
+      const owner = pointerOwner(text, pointer, clause.dates);
+      if (owner) cited.add(owner.index);
+    }
+
+    if (clause.dates.length === 0) continue;
+
+    // The one cross-clause rule. An UNDATED pointer's subject carries into the
+    // next clause, across a `;` or `|` only:
+    //
+    //   "#154 is already live; applied 2026-08-04"
+    //        the citation has no date yet, so the one after the separator is
+    //        still its own.
+    //
+    //   "#154 Sr PM (applied 2026-08-04); applied 2026-06-15"
+    //        the citation already carries its date, so it is satisfied and the
+    //        second date is a new subject -- this row's own. This is the more
+    //        common shape: two roles live at one employer, and the note naming
+    //        the sibling is the same note recording this submission.
+    //
+    // It reaches exactly one clause. A pointer four clauses back, with
+    // unrelated clauses in between, is not stating when this row was submitted:
+    // a tracker row read "...not row 39 (a different employer); no prior
+    // application there; one-active-application policy unverified; posted:
+    // 2026-10-29; Applied 2026-10-30 via Greenhouse", and carrying that scope
+    // discarded a date no reader would call ambiguous.
+    //
+    // KNOWN LIMIT, and the reason this rule is structural rather than clever:
+    // "Sibling #154 is live; same ATS; applied 2026-08-04 to that sibling" also
+    // stops carrying, so that date is reported as this row's. Telling it apart
+    // from the row above needs the anaphora ("to that sibling") read, and the
+    // attempt to do so by matching such wording produced three fresh
+    // misattributions of its own -- including discarding a real date from
+    // "Applied 2026-08-04 for this role", where the wording names the CURRENT
+    // row. One documented limit in the cheaper direction beats three bugs.
+    // Excluding a reply candidate requires stronger evidence than reporting a
+    // cadence date. In that opt-in path, an undated sibling subject remains
+    // uncertain across undated soft clauses. Stop at a date or sentence break;
+    // do not guess whether prose such as "to that sibling" changes the subject.
+    let previousIndex = i - 1;
+    if (requireUnambiguousDate) {
+      while (previousIndex >= 0 && clauses[previousIndex + 1].sepBefore === 'soft'
+        && clauses[previousIndex].dates.length === 0
+        && clauses[previousIndex].pointers.length === 0) previousIndex -= 1;
+    }
+    const previous = clauses[previousIndex];
+    if (
+      clauses[previousIndex + 1].sepBefore === 'soft'
+      && previous
+      && previous.pointers.length > 0
+      && previous.dates.length === 0
+    ) {
+      for (const d of clause.dates) cited.add(d.index);
+    }
+  }
+
+  return cited;
 }
 
 // True only when YYYY-MM-DD names a day that exists. Round-tripping through a
@@ -186,19 +635,41 @@ export function isRealCalendarDate(iso) {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
 }
 
+// The day each row moved to Applied, read with funnel-velocity.mjs's ledger
+// rules so corrections and retractions resolve the same way in both reports.
+export function statusLogAppliedDates(statusLogContent) {
+  const dates = new Map();
+  if (!statusLogContent) return dates;
+  let states;
+  try {
+    states = loadCanonicalStates(join(CODEBASE_ROOT, 'templates', 'states.yml'));
+  } catch (err) {
+    console.error(`[followup-cadence] cannot read canonical states, ignoring status-log.tsv: ${err.message}`);
+    return dates;
+  }
+  for (const [num, timeline] of foldObservations(parseStatusLog(statusLogContent, states).observations)) {
+    const applied = timeline.filter(o => o.to === 'Applied' && o.dayMath && isRealCalendarDate(o.date)).pop();
+    if (applied) dates.set(num, applied.date);
+  }
+  return dates;
+}
+
 // Which date the cadence is measured from, and where it came from. A caller
 // cannot otherwise tell a real application date from the evaluation-date proxy,
 // so an inferred age reads exactly like a measured one — and acting on that
 // silently-wrong number is what pushes a live application into "cold".
-export function resolveAppliedDate(app) {
+//
+// Notes rank above the ledger, as in followup-seed.mjs: a transition logged
+// without --on carries the day it was logged, not the day it was sent.
+export function resolveAppliedDate(app, statusLogDate = null) {
   // requireValidCalendarDate: an impossible date in the notes must degrade to
   // the labelled fallback rather than be reported as a measured date. One bad
   // row must not fail the whole report, so this skips rather than throws —
   // unlike followup-seed.mjs, which refuses to pin a follow-up off a bad date.
   const fromNotes = parseAppliedDate(app?.notes, { requireValidCalendarDate: true });
-  return fromNotes
-    ? { appliedDate: fromNotes, appDateSource: 'notes' }
-    : { appliedDate: app?.date ?? null, appDateSource: 'evaluation-date-fallback' };
+  if (fromNotes) return { appliedDate: fromNotes, appDateSource: 'notes' };
+  if (statusLogDate) return { appliedDate: statusLogDate, appDateSource: 'status-log' };
+  return { appliedDate: app?.date ?? null, appDateSource: 'evaluation-date-fallback' };
 }
 
 export function daysBetween(d1, d2) {
@@ -221,10 +692,11 @@ export function addDays(date, days) {
 // below is what the CLI path uses.
 function parseTrackerContent(content) {
   const lines = String(content ?? '').split('\n');
-  const colmap = resolveColumns(lines);
+  const parseOptions = { allowTabs: true, allowIndentation: true };
+  const colmap = resolveColumns(lines, parseOptions);
   const entries = [];
   for (const line of lines) {
-    const row = parseTrackerRow(line, colmap);
+    const row = parseTrackerRow(line, colmap, parseOptions);
     if (row) entries.push(row);
   }
   return entries;
@@ -290,9 +762,19 @@ export { parseFollowups as parseFollowupsContent };
 // follow-up logged on/after the pin's set-date resumes the normal schedule.
 // Stored in data/follow-ups.md as directive lines:
 //   - next #42 2026-07-10 (set 2026-07-02)
+//   - next #42 2026-07-10 (set 2026-07-02) — why the date was pinned
 // The `(set …)` part records when the pin was made; if omitted (hand-written)
 // it defaults to the pinned date itself. The LAST pin line per application wins.
-const OVERRIDE_RE = /^-\s+next\s+#(\d+)\s+(\d{4}-\d{2}-\d{2})(?:\s+\(set\s+(\d{4}-\d{2}-\d{2})\))?\s*$/i;
+//
+// A trailing `— note` is accepted and ignored. Pins are written by hand as
+// often as by `followup-seed.mjs`, and a hand-written pin almost always wants
+// to record WHY the date moved. Anchoring the pattern immediately after the
+// `(set …)` group made every annotated pin fail to match — silently, since a
+// non-matching line is indistinguishable from an ordinary bullet. The failure
+// mode is the dangerous direction: the pin vanishes, the computed cadence
+// takes over, and the application reports overdue when the user had
+// explicitly deferred it.
+const OVERRIDE_RE = /^-\s+next\s+#(\d+)\s+(\d{4}-\d{2}-\d{2})(?:\s+\(set\s+(\d{4}-\d{2}-\d{2})\))?(?:\s*[—–-].*)?\s*$/i;
 
 export function parseNextOverrides(content) {
   const byApp = new Map();
@@ -315,6 +797,83 @@ export function resolveNextOverride(override, lastFollowupDate) {
   return override.date;
 }
 
+// --- Retire directives ---
+// Not every application has a reachable human behind it. A cold ATS submission
+// with no contact on file has no follow-up channel at all, yet the cadence
+// keeps reporting it overdue every week forever. A dashboard whose overdue
+// count is mostly un-actionable rows trains the user to stop reading it, which
+// costs far more than the rows themselves.
+//
+// A retire directive drops ONE application out of the cadence:
+//   - cleared #42 2026-08-04 — no contact on file, no warm path
+// The date records when the retirement was made. This closes the follow-up
+// loop only — it does NOT close the application. The tracker row keeps its
+// status and any inbound reply is still caught by reply-watch.
+//
+// Like a pin, a retirement is revoked by a follow-up logged after it, so
+// re-engaging a retired application resumes its normal cadence with no
+// bookkeeping. The LAST directive per application wins, and a retirement
+// outranks a pin on the same application: retiring is the more explicit
+// "stop surfacing this", and reviving it is a one-line edit either way.
+const CLEARED_RE = /^-\s+cleared\s+#(\d+)\s+(\d{4}-\d{2}-\d{2})(?:\s*[—–-].*)?\s*$/i;
+
+export function parseClearedDirectives(content) {
+  const byApp = new Map();
+  for (const line of String(content ?? '').split('\n')) {
+    const m = line.match(CLEARED_RE);
+    if (!m) continue;
+    const setDate = m[2];
+    if (!parseDate(setDate)) continue; // an impossible date never poisons the analysis
+    const appNum = parseInt(m[1]);
+    byApp.set(appNum, { appNum, setDate });
+  }
+  return byApp;
+}
+
+// Mirrors resolveNextOverride's revival rule, including the same-day tie:
+// "log a final follow-up, then retire" is the common flow, so a follow-up
+// dated the same day as the retirement does not undo it.
+export function isRetired(cleared, lastFollowupDate) {
+  if (!cleared) return false;
+  if (lastFollowupDate && lastFollowupDate > cleared.setDate) return false;
+  return true;
+}
+
+// --- Redirect directives ---
+// When dedup-tracker removes a duplicate row, the follow-ups already sent for
+// it still sit under the removed number. The log is append-only, so they are
+// not rewritten; a redirect line records where they now belong:
+//   - moved #9 → #7 (2026-12-02)
+// The cadence reads follow-ups, pins and retirements filed under #9 as #7's.
+// A number that is a live application again (reused) is never redirected.
+const MOVED_RE = /^-\s+moved\s+#(\d+)\s*(?:→|->)\s*#(\d+)(?:\s+\(\d{4}-\d{2}-\d{2}\))?(?:\s*[—–-].*)?\s*$/i;
+
+export function parseRedirects(content) {
+  const byApp = new Map();
+  for (const line of String(content ?? '').split('\n')) {
+    const m = line.match(MOVED_RE);
+    if (!m) continue;
+    const from = parseInt(m[1]);
+    const to = parseInt(m[2]);
+    if (from !== to) byApp.set(from, to);
+  }
+  return byApp;
+}
+
+// Follows a chain of redirects (#9 → #7 → #3) to the row that holds the
+// history. Stops at a live application, on a loop, or after a bounded walk.
+export function resolveRedirect(num, redirects, live) {
+  let current = num;
+  const seen = new Set([current]);
+  while (redirects.has(current) && !(live && live.has(current))) {
+    const next = redirects.get(current);
+    if (seen.has(next)) break;
+    seen.add(next);
+    current = next;
+  }
+  return current;
+}
+
 // --- Extract contacts from notes ---
 // Outreach recorded in notes is usually a NAME, not an email — LinkedIn, the
 // most common channel, never produces one. An email-only parser therefore
@@ -326,7 +885,13 @@ export function resolveNextOverride(override, lastFollowupDate) {
 // Emitted shape is `{ name, email, channel }`. `email` stays first-class (and
 // remains non-null for email contacts) so existing consumers keep working;
 // `channel` is additive.
-const EMAIL_RE = /[\w.-]+@[\w.-]+\.\w+/g;
+// `+` must be in the local part. \w is [A-Za-z0-9_], so the previous class silently TRUNCATED a
+// plus-addressed address at the plus — `mayank+6a88…@reply.cutshort.io` was captured as
+// `6a88…@reply.cutshort.io`, a different mailbox that would bounce. Recruiting platforms route
+// replies through exactly this form (CutShort, Greenhouse, Lever, Workable all use
+// `name+token@reply.domain`), so the addresses most worth capturing were the ones being corrupted
+// — and corrupted into something that still looks like a valid address, so nothing notices.
+const EMAIL_RE = /[\w.+%-]+@[\w.-]+\.\w+/g;
 
 // Name-shaped contacts are gated on an explicit outreach verb or role word, so
 // a capitalized company name ("Acme Corp") can never be mistaken for a person.
@@ -347,7 +912,43 @@ function splitStatements(notes) {
   return String(notes).split(/[;\n]+|\.\s+(?=[A-Z])/).filter(s => s.trim());
 }
 
-export function extractContacts(notes) {
+/**
+ * The candidate's own addresses, so a note that mentions them is not reported as somebody to chase.
+ *
+ * Tracker notes routinely cite your own mailbox while recording where a search ran — e.g. "searched
+ * both accounts (personal + me@work.example) for this thread" written to establish that a reply was
+ * NOT received. extractContacts has no concept of self, so it reads that as a repliable human and
+ * the row advertises a contact that cannot be written to. That is worse than reporting no contact:
+ * it makes an un-chaseable row look actionable.
+ *
+ * Read from config/profile.yml rather than hardcoded, so it stays correct per profile. Fails open —
+ * an absent or unreadable profile yields an empty set, because a missing profile must never start
+ * deleting real contacts.
+ */
+export function loadSelfIdentities(profilePath = PROFILE_FILE) {
+  if (!profilePath || !existsSync(profilePath)) return new Set();
+  let raw;
+  try {
+    raw = loadYaml(readFileSync(profilePath, 'utf-8')) || {};
+  } catch {
+    return new Set();
+  }
+  const out = new Set();
+  const push = (v) => { if (typeof v === 'string' && v.includes('@')) out.add(v.trim().toLowerCase()); };
+  push(raw.candidate?.email);
+  // Only iterate an actual array. A hand-edited profile can reasonably hold a mapping here
+  // (`alternate_emails: { work: me@example.com }`), and `for...of` on an object throws — at module
+  // load, because SELF_IDENTITIES is initialised at import time. That would take followup-cadence
+  // down entirely over a cosmetic config mistake, which is the opposite of the fail-open behaviour
+  // this function promises everywhere else.
+  const alternates = raw.candidate?.alternate_emails;
+  if (Array.isArray(alternates)) for (const alt of alternates) push(alt);
+  return out;
+}
+
+const SELF_IDENTITIES = loadSelfIdentities();
+
+export function extractContacts(notes, selfIdentities = SELF_IDENTITIES) {
   if (!notes) return [];
   const byEmail = new Map();  // normalized email -> contact
   const byName = new Map();   // normalized name  -> contact
@@ -418,7 +1019,8 @@ export function extractContacts(notes) {
     for (const name of names) add({ name, email: null, channel });
   }
 
-  return contacts;
+  // A note citing your own mailbox is not a person to follow up with.
+  return contacts.filter((c) => !(c.email && selfIdentities.has(c.email.toLowerCase())));
 }
 
 // The channel a single statement names, when it names one. Null rather than a
@@ -441,43 +1043,64 @@ export function contactLabel(contact) {
 
 // --- Resolve report path ---
 export function resolveReportPath(reportField, appsFile = APPS_FILE, repoRoot = CAREER_OPS) {
-  const match = reportField.match(/\]\(([^)]+)\)/);
-  if (!match) return null;
-  // Report links in the tracker are normalized relative to the tracker file's
-  // own directory (see PR #760 — `merge-tracker.mjs --migrate`). Resolve against
-  // dirname(APPS_FILE), not the project root, otherwise relative paths like
-  // `../reports/...` (the data/applications.md layout) escape above the project.
-  const fullPath = join(dirname(appsFile), match[1]);
-  const repoRelative = relative(repoRoot, fullPath).split(sep).join('/');
-  if (repoRelative.startsWith('../') || repoRelative === '..' || !repoRelative.startsWith('reports/')) return null;
-  return existsSync(fullPath) ? repoRelative : null;
+  const target = firstLinkTarget(reportField);
+  if (target == null) return null;
+  // Two shapes name the same file. Writers emit a repo-root link,
+  // `(reports/file.md)`, and merge-tracker rewrites it relative to the tracker
+  // directory, `(../reports/file.md)` (PR #760). Try the tracker-relative path
+  // first. A link with no `..` segment is also tried from the repo root, which
+  // is where the unmigrated shape actually lives. A `..` segment is not given
+  // that second try, so the link cannot walk out of reports/.
+  const candidates = [join(dirname(appsFile), target)];
+  if (!target.startsWith('/') && !target.split(/[\\/]/).includes('..')) {
+    const fromRoot = join(repoRoot, target);
+    if (fromRoot !== candidates[0]) candidates.push(fromRoot);
+  }
+  for (const fullPath of candidates) {
+    const repoRelative = relative(repoRoot, fullPath).split(sep).join('/');
+    if (repoRelative.startsWith('../') || repoRelative === '..' || !repoRelative.startsWith('reports/')) continue;
+    if (existsSync(fullPath)) return repoRelative;
+  }
+  return null;
 }
 
 // --- Compute urgency ---
-// For responded/interview, logged follow-ups CLEAR the overdue state and the
+// For responded/assessment/interview, logged follow-ups CLEAR the overdue state and the
 // clock restarts from the last touch (re-overdue every responded_subsequent
 // days) — matching the cadence table in modes/followup.md ("Responded: every
-// 3 days · Interview: thank-you, then every 3 days, no limit").
-export function computeUrgency(status, daysSinceApp, daysSinceLastFollowup, followupCount) {
+// 3 days · Assessment uses the responded cadence · Interview: thank-you, then
+// every 3 days, no limit").
+//
+// `hasRepliableContact` says whether the tracker notes name somebody who can be
+// written to. For a thread where the company has already replied, a due
+// follow-up with a person on the other end is `urgent`, and one with nobody to
+// write to stays `overdue`. Without this, `urgent` was reachable only while
+// daysSinceApp < responded_initial (1 day), so a live thread aged into
+// `overdue` within a day and read the same as a dead no-reply row. It defaults
+// to false, so existing callers behave as before. `applied` is not escalated:
+// no reply has arrived, so a contact address is not evidence of a conversation.
+export function computeUrgency(status, daysSinceApp, daysSinceLastFollowup, followupCount, hasRepliableContact = false) {
+  const due = hasRepliableContact ? 'urgent' : 'overdue';
   if (status === 'applied') {
     if (followupCount >= CADENCE.applied_max_followups) return 'cold';
     if (followupCount === 0 && daysSinceApp >= CADENCE.applied_first) return 'overdue';
     if (followupCount > 0 && daysSinceLastFollowup !== null && daysSinceLastFollowup >= CADENCE.applied_subsequent) return 'overdue';
     return 'waiting';
   }
-  if (status === 'responded') {
+  if (status === 'responded' || status === 'assessment') {
     if (daysSinceLastFollowup !== null) {
-      return daysSinceLastFollowup >= CADENCE.responded_subsequent ? 'overdue' : 'waiting';
+      return daysSinceLastFollowup >= CADENCE.responded_subsequent ? due : 'waiting';
     }
     if (daysSinceApp < CADENCE.responded_initial) return 'urgent';
-    if (daysSinceApp >= CADENCE.responded_subsequent) return 'overdue';
+    if (daysSinceApp >= CADENCE.responded_subsequent) return due;
     return 'waiting';
   }
   if (status === 'interview') {
+    if (CADENCE.interview_followups === false) return 'waiting';
     if (daysSinceLastFollowup !== null) {
-      return daysSinceLastFollowup >= CADENCE.responded_subsequent ? 'overdue' : 'waiting';
+      return daysSinceLastFollowup >= CADENCE.responded_subsequent ? due : 'waiting';
     }
-    return daysSinceApp >= CADENCE.interview_thankyou ? 'overdue' : 'waiting';
+    return daysSinceApp >= CADENCE.interview_thankyou ? due : 'waiting';
   }
   return 'waiting';
 }
@@ -490,11 +1113,12 @@ export function computeNextFollowupDate(status, appDate, lastFollowupDate, follo
     if (lastFollowupDate) return addDays(parseDate(lastFollowupDate), CADENCE.applied_subsequent);
     return addDays(parseDate(appDate), CADENCE.applied_first);
   }
-  if (status === 'responded') {
+  if (status === 'responded' || status === 'assessment') {
     if (lastFollowupDate) return addDays(parseDate(lastFollowupDate), CADENCE.responded_subsequent);
     return addDays(parseDate(appDate), CADENCE.responded_initial);
   }
   if (status === 'interview') {
+    if (CADENCE.interview_followups === false) return null;
     // After the thank-you is logged, subsequent touches follow the responded
     // cadence (modes/followup.md: "Every 3 days · No limit").
     if (lastFollowupDate) return addDays(parseDate(lastFollowupDate), CADENCE.responded_subsequent);
@@ -512,20 +1136,68 @@ export function computeNextFollowupDate(status, appDate, lastFollowupDate, follo
 // requires followupCount >= applied_max_followups) simply never triggers —
 // no error, no guessing, matching the same "absent optional file = pass
 // through" convention used elsewhere in this project.
-export function analyzeFromContent(trackerContent, followupsContent = '') {
+export function analyzeFromContent(trackerContent, followupsContent = '', { enabled = true, statusLogContent = '' } = {}) {
+  if (!enabled) {
+    return {
+      followupsEnabled: false,
+      metadata: { analysisDate: today().toISOString().split('T')[0], totalTracked: 0, actionable: 0, overdue: 0, urgent: 0, cold: 0, waiting: 0, retired: 0 },
+      entries: [],
+      cadenceConfig: CADENCE,
+      cadenceDefaults: DEFAULT_CADENCE,
+    };
+  }
   const apps = parseTrackerContent(trackerContent);
   if (apps.length === 0) {
-    return { error: 'No applications found in tracker.' };
+    // cadenceDefaults rides along on the error. It is a constant, so it is just
+    // as valid with no applications as with a hundred, and this is the ONE
+    // state where a consumer cannot do without it: on a first run the web
+    // cadence form has no profile overrides to fall back on either, so
+    // withholding it renders six empty fields with nothing to type back in.
+    // The rest of the normal shape rides along too, zeroed, so a reader that
+    // skips `error` (the web follow-ups page) renders an empty tracker instead
+    // of "cadence unavailable".
+    return {
+      error: 'No applications found in tracker.',
+      noData: true,
+      metadata: {
+        analysisDate: today().toISOString().split('T')[0],
+        totalTracked: 0, actionable: 0, overdue: 0, urgent: 0, cold: 0, waiting: 0, retired: 0,
+      },
+      entries: [],
+      cadenceConfig: CADENCE,
+      cadenceDefaults: DEFAULT_CADENCE,
+    };
   }
 
   const followups = parseFollowups(followupsContent);
-  const overrides = parseNextOverrides(String(followupsContent ?? ''));
+  const overridesRaw = parseNextOverrides(String(followupsContent ?? ''));
+  const clearedRaw = parseClearedDirectives(followupsContent);
+  const appliedOn = statusLogAppliedDates(statusLogContent);
+
+  // Follow-ups, pins and retirements filed under a removed duplicate belong to
+  // the row that kept its place (redirect lines in follow-ups.md).
+  const redirects = parseRedirects(followupsContent);
+  const liveNums = new Set(apps.map(a => a.num));
+  const homeOf = (n) => resolveRedirect(n, redirects, liveNums);
+  // The kept row's own pin or retirement wins over one carried from a removed row.
+  const carry = (map) => {
+    const out = new Map();
+    for (const [n, v] of map) if (homeOf(n) === n) out.set(n, v);
+    for (const [n, v] of map) {
+      const home = homeOf(n);
+      if (home !== n && !out.has(home)) out.set(home, v);
+    }
+    return out;
+  };
+  const overrides = carry(overridesRaw);
+  const cleared = carry(clearedRaw);
 
   // Group follow-ups by app number
   const followupsByApp = new Map();
   for (const fu of followups) {
-    if (!followupsByApp.has(fu.appNum)) followupsByApp.set(fu.appNum, []);
-    followupsByApp.get(fu.appNum).push(fu);
+    const home = homeOf(fu.appNum);
+    if (!followupsByApp.has(home)) followupsByApp.set(home, []);
+    followupsByApp.get(home).push(fu);
   }
 
   const now = today();
@@ -534,11 +1206,13 @@ export function analyzeFromContent(trackerContent, followupsContent = '') {
   for (const app of apps) {
     const normalized = normalizeStatus(app.status);
     if (!ACTIONABLE_STATUSES.includes(normalized)) continue;
+    // Interview scheduling can be managed separately from follow-up cadence.
+    // Exclude before pins so an old next-date cannot revive a disabled row.
+    if (normalized === 'interview' && CADENCE.interview_followups === false) continue;
 
-    // Prefer the "Applied YYYY-MM-DD" date from notes; fall back to the column.
     // appDateSource travels with the entry so a consumer can tell a measured
     // age from one inferred off the evaluation date.
-    const { appliedDate, appDateSource } = resolveAppliedDate(app);
+    const { appliedDate, appDateSource } = resolveAppliedDate(app, appliedOn.get(app.num));
     const appDate = parseDate(appliedDate);
     if (!appDate) continue;
 
@@ -557,7 +1231,10 @@ export function analyzeFromContent(trackerContent, followupsContent = '') {
       if (lastDate) daysSinceLastFollowup = daysBetween(lastDate, now);
     }
 
-    let urgency = computeUrgency(normalized, daysSinceApp, daysSinceLastFollowup, followupCount);
+    // Extracted before urgency: whether a person can be written to is an input to it.
+    const contacts = extractContacts(app.notes);
+    const hasRepliableContact = contacts.some((c) => (c.email ? !/no-?reply|donotreply/i.test(c.email) : !!c.name));
+    let urgency = computeUrgency(normalized, daysSinceApp, daysSinceLastFollowup, followupCount, hasRepliableContact);
     let nextFollowupDate = computeNextFollowupDate(normalized, appliedDate, lastFollowupDate, followupCount);
 
     // A pinned next-date takes precedence over the computed cadence (explicit
@@ -569,10 +1246,17 @@ export function analyzeFromContent(trackerContent, followupsContent = '') {
       urgency = daysBetween(parseDate(nextOverride), now) >= 0 ? 'overdue' : 'waiting';
     }
 
+    // A retirement outranks a pin: it means "there is no channel here", which
+    // no computed or pinned date can make true.
+    const retired = isRetired(cleared.get(app.num), lastFollowupDate);
+    if (retired) {
+      urgency = 'retired';
+      nextFollowupDate = null;
+    }
+
     const nextDate = nextFollowupDate ? parseDate(nextFollowupDate) : null;
     const daysUntilNext = nextDate ? daysBetween(now, nextDate) : null;
 
-    const contacts = extractContacts(app.notes);
     const reportPath = resolveReportPath(app.report);
 
     entries.push({
@@ -604,38 +1288,62 @@ export function analyzeFromContent(trackerContent, followupsContent = '') {
     });
   }
 
-  // Sort by urgency priority: urgent > overdue > waiting > cold
   const urgencyOrder = { urgent: 0, overdue: 1, waiting: 2, cold: 3 };
-  entries.sort((a, b) => (urgencyOrder[a.urgency] ?? 9) - (urgencyOrder[b.urgency] ?? 9));
+  const byPressure = (a, b) =>
+    (urgencyOrder[a.urgency] ?? 9) - (urgencyOrder[b.urgency] ?? 9)
+    || (a.daysUntilNext ?? Infinity) - (b.daysUntilNext ?? Infinity)
+    || b.daysSinceApplication - a.daysSinceApplication
+    || a.num - b.num;
+  entries.sort(byPressure);
+
+  // Retired applications are counted but not listed — surfacing them in the
+  // entries array would defeat the point of retiring them, and the count keeps
+  // the retirement visible enough to be reconsidered.
+  const retiredCount = entries.filter(e => e.urgency === 'retired').length;
+  const active = entries.filter(e => e.urgency !== 'retired');
 
   const filtered = overdueOnly
-    ? entries.filter(e => e.urgency === 'overdue' || e.urgency === 'urgent')
-    : entries;
+    ? active.filter(e => e.urgency === 'overdue' || e.urgency === 'urgent')
+    : active;
 
   return {
     metadata: {
       analysisDate: now.toISOString().split('T')[0],
       totalTracked: apps.length,
-      actionable: entries.length,
-      overdue: entries.filter(e => e.urgency === 'overdue').length,
-      urgent: entries.filter(e => e.urgency === 'urgent').length,
-      cold: entries.filter(e => e.urgency === 'cold').length,
-      waiting: entries.filter(e => e.urgency === 'waiting').length,
+      actionable: active.length,
+      overdue: active.filter(e => e.urgency === 'overdue').length,
+      urgent: active.filter(e => e.urgency === 'urgent').length,
+      cold: active.filter(e => e.urgency === 'cold').length,
+      waiting: active.filter(e => e.urgency === 'waiting').length,
+      retired: retiredCount,
     },
     entries: filtered,
     cadenceConfig: CADENCE,
+    // The EFFECTIVE cadence above is defaults+profile overrides. Consumers that
+    // need to show what a value would be WITHOUT the user's override (the web
+    // settings form's placeholder) need the pure defaults too — sourcing that
+    // placeholder from cadenceConfig would render a user's own override as the
+    // default they'd be reverting to. Emitting both is what lets the web stop
+    // hand-copying DEFAULT_CADENCE (#2369).
+    cadenceDefaults: DEFAULT_CADENCE,
   };
 }
 
 // --- Main analysis (disk-backed CLI entry point) ---
 function analyze() {
+  if (!loadFollowupsEnabled()) return analyzeFromContent('', '', { enabled: false });
   const trackerContent = existsSync(APPS_FILE) ? readFileSync(APPS_FILE, 'utf-8') : '';
   const followupsContent = existsSync(FOLLOWUPS_FILE) ? readFileSync(FOLLOWUPS_FILE, 'utf-8') : '';
-  return analyzeFromContent(trackerContent, followupsContent);
+  const statusLogContent = existsSync(STATUS_LOG_FILE) ? readFileSync(STATUS_LOG_FILE, 'utf-8') : '';
+  return analyzeFromContent(trackerContent, followupsContent, { enabled: loadFollowupsEnabled(), statusLogContent });
 }
 
 // --- Summary mode ---
 function printSummary(result) {
+  if (result.followupsEnabled === false) {
+    console.log('\nFollow-ups are turned off (follow_ups.enabled: false in config/profile.yml).\n');
+    return;
+  }
   if (result.error) {
     console.log(`\n${result.error}\n`);
     return;
@@ -681,15 +1389,56 @@ function printSummary(result) {
   console.log('');
 }
 
+// ── CLI flags + help ────────────────────────────────────────────────
+
+// --json is the DEFAULT output form, not a mode switch: it names what the
+// script already does with no flag at all. It is listed here because callers
+// pass it explicitly — web/src/app/api/followups/route.ts and
+// web/src/app/api/followups/cadence/route.ts both spawn `[script, '--json']`
+// — and validateFlags() rejects any flag not on this list, so omitting it
+// made both routes exit 1 and read as "no follow-ups" (#3196 added the
+// validation without the flag the web already passed).
+const KNOWN_FLAGS = ['--summary', '--json', '--overdue-only', '--applied-days', '--help', '-h'];
+const VALUE_FLAGS = ['--applied-days'];
+
+const USAGE = `Usage:
+  node followup-cadence.mjs                    # full JSON analysis to stdout
+  node followup-cadence.mjs --json             # same as above, JSON is the default
+  node followup-cadence.mjs --summary          # human-readable dashboard (wins over --json)
+  node followup-cadence.mjs --overdue-only     # only show overdue/urgent entries
+  node followup-cadence.mjs --applied-days 10  # override applied_first cadence (days)
+  node followup-cadence.mjs --help|-h          # print this usage block and exit`;
+
 // --- Run (CLI only; guarded so the module is safely importable for tests) ---
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(import.meta.url)) {
+  // Must run inside this guard, not at module top level: CADENCE (above) is a
+  // module-level singleton built at import time, and test-all.mjs section 12
+  // dynamic-imports this module in-process to read it — validating the host
+  // process's own argv there would false-positive on the test runner's flags.
+  validateFlags(args, KNOWN_FLAGS, USAGE, { valueFlags: VALUE_FLAGS, requireOperand: true });
+
+  // positiveInteger() (used to build CADENCE above) treats a NaN/negative value
+  // as "absent" and silently keeps the default — exactly the wrong-answer-at-
+  // exit-0 shape this fix exists to close. A value that was actually SUPPLIED
+  // must fail loudly instead of being swallowed the same way a bad flag NAME
+  // used to be.
+  if (appliedDaysRaw !== undefined && !(Number.isFinite(appliedDaysOverride) && appliedDaysOverride >= 0)) {
+    console.error(`Error: --applied-days requires a non-negative integer, got "${appliedDaysRaw}"`);
+    process.exit(1);
+  }
+
   const result = analyze();
 
+  // --summary wins when both are given: it is the flag that asks for something
+  // other than the default, so it is the one carrying an intention.
   if (summaryMode) {
     printSummary(result);
   } else {
     console.log(JSON.stringify(result, null, 2));
   }
 
-  if (result.error) process.exit(1);
+  // An empty tracker is a new user, not a failure. analyze-patterns.mjs and the
+  // other tracker readers exit 0 here too; exiting 1 made the web dashboard read
+  // a first run as "cadence unavailable".
+  if (result.error && !result.noData) process.exit(1);
 }

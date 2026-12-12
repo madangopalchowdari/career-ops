@@ -32,7 +32,7 @@
  * copies the row's `sources` so whoever picks it up knows exactly where to
  * re-verify.
  *
- * Thresholds are strict positive integers: an invalid --max-age-months value
+ * Thresholds are safe positive integers: an invalid --max-age-months value
  * is a usage error (exit 1, fail-fast — never a silent fallback); an invalid
  * config table_freshness.max_age_months is reported as a warning and the
  * default applies.
@@ -47,21 +47,45 @@
  *      node check-table-freshness.mjs --today 2026-10-02 (deterministic date for tests)
  *      node check-table-freshness.mjs --self-test
  *
- * Issue #2036 — github.com/santifer/career-ops
+ * Issue #2036 — github.com/career-ops-hq/career-ops
  */
 
 import { readFileSync, readdirSync, existsSync } from 'fs';
 import { join, dirname } from 'path';
-import { fileURLToPath, pathToFileURL } from 'url';
-import yaml from 'js-yaml';
-import { flagValue } from './lib/cli-flags.mjs';
+import { fileURLToPath } from 'url';
+import { loadYaml } from './lib/yaml-document.mjs';
+import { flagValue, safeIntFlag, validateFlags } from './lib/cli-flags.mjs';
+import { localToday } from './lib/local-today.mjs';
+import { parseDate } from './lib/parse-date.mjs';
+import { isMainModule } from './lib/is-main-module.mjs';
+import { getCareerOpsRoot, getProfilePath } from './path-resolver.mjs';
 
 const CAREER_OPS = dirname(fileURLToPath(import.meta.url));
+const DATA_ROOT = getCareerOpsRoot();
 const TEMPLATES_DIR = join(CAREER_OPS, 'templates');
 const DEFAULT_MAX_AGE_MONTHS = 12;
 
 // --- CLI args ---
 const args = process.argv.slice(2);
+
+// --help fell through to a full freshness scan and printed the report (#2855).
+// Handled via lib/cli-flags.mjs's validateFlags() (#2775), which also rejects
+// unrecognized flags before --help so `--help --bogus` still errors.
+const KNOWN_FLAGS = ['--summary', '--self-test', '--max-age-months', '--today', '--help', '-h'];
+
+// Both take their value as the next argv token.
+const VALUE_FLAGS = ['--max-age-months', '--today'];
+
+const USAGE = `Usage:
+  node check-table-freshness.mjs                       # JSON freshness report
+  node check-table-freshness.mjs --summary             # human-readable table
+  node check-table-freshness.mjs --max-age-months <n>  # review-due threshold (default: 12)
+  node check-table-freshness.mjs --today <YYYY-MM-DD>  # evaluate as of a fixed date
+  node check-table-freshness.mjs --self-test           # run the inline self-test
+  node check-table-freshness.mjs --help                # show this message
+
+Exits 1 when any row is expired (past next_effective without re-verification).`;
+
 const summaryMode = args.includes('--summary');
 const selfTestMode = args.includes('--self-test');
 const maxAgeRaw = flagValue(args, '--max-age-months') ?? null;
@@ -72,55 +96,56 @@ const todayFlag = flagValue(args, '--today') ?? null;
 // number of months, so anything else is rejected outright (null). Accepts
 // number values too (YAML config yields real numbers, not strings).
 export function parsePositiveInt(value) {
-  if (typeof value === 'number') {
-    return Number.isInteger(value) && value > 0 ? value : null;
-  }
-  const s = String(value ?? '').trim();
-  if (!/^\d+$/.test(s)) return null;
-  const n = Number(s);
-  return n > 0 ? n : null;
+  const months = typeof value === 'string' ? safeIntFlag(value, null) : value;
+  return Number.isSafeInteger(months) && months > 0 ? months : null;
 }
 
 // --- Date helpers (UTC-midnight calendar math — no time-of-day drift) ---
-export function parseDate(dateStr) {
-  const iso = String(dateStr ?? '').trim();
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null;
-  const date = new Date(`${iso}T00:00:00Z`);
-  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== iso) return null;
-  return date;
-}
-
 const isoDay = (date) => date.toISOString().slice(0, 10);
 
 // Shift a UTC-midnight date by whole calendar months, clamping the day to the
 // target month's length (2026-03-31 minus 1 month is 2026-02-28, never a
 // rollover into March).
 export function addMonthsUTC(date, deltaMonths) {
-  const y = date.getUTCFullYear();
-  const m = date.getUTCMonth();
-  const d = date.getUTCDate();
-  const daysInTarget = new Date(Date.UTC(y, m + deltaMonths + 1, 0)).getUTCDate();
-  return new Date(Date.UTC(y, m + deltaMonths, Math.min(d, daysInTarget)));
+  const result = new Date(date);
+  result.setUTCMonth(date.getUTCMonth() + deltaMonths + 1, 0);
+  result.setUTCDate(Math.min(date.getUTCDate(), result.getUTCDate()));
+  result.setUTCHours(0, 0, 0, 0);
+  return result;
 }
 
 // --- Row extraction ---
-// Given a parsed YAML document of any shape, find its jurisdiction row-sets:
-// arrays (top-level, or under any top-level key) where at least one object
-// row carries an `as_of` field. Once an array qualifies as a row-set, EVERY
-// object row in it is returned — rows missing the mandatory `as_of` are
-// tagged `missingAsOf: true` so checkFreshness can warn about them instead of
-// letting them silently vanish from validation. Arrays with no `as_of` rows
-// at all (states.yml's state list, portals.example.yml's companies) never
-// qualify, so unrelated templates stay silently skipped.
-// A file qualifies as a jurisdiction table iff this returns at least one row.
+// Given a parsed YAML document of any shape, find its jurisdiction row-sets.
+// Two shapes qualify, both keyed off the same signal — at least one member
+// carries `as_of`:
+//   1. Arrays (top-level, or under any top-level key) whose items are object
+//      rows, e.g. `rows: [{ jurisdiction: "CA-ON", as_of: ... }, ...]`.
+//   2. Mappings under a top-level key whose VALUES are themselves object
+//      rows, e.g. `jurisdictions: { CA-ON: { as_of: ..., ... }, US-CO: {...} }`
+//      (a mapping-shaped table keyed by jurisdiction code rather than an
+//      array of rows — the jurisdiction code is the map key rather than a
+//      `jurisdiction` field, so it is synthesized onto the row when the row
+//      doesn't already declare its own).
+// Once a row-set qualifies, EVERY row in it is returned — rows missing the
+// mandatory `as_of` are tagged `missingAsOf: true` so checkFreshness can warn
+// about them instead of letting them silently vanish from validation.
+// Row-sets with no `as_of` rows at all (states.yml's state list,
+// portals.example.yml's companies) never qualify, so unrelated templates
+// stay silently skipped. A file qualifies as a jurisdiction table iff this
+// returns at least one row.
 export function extractRows(doc) {
   const isObjectRow = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
   const arrays = [];
+  const mappings = [];
   if (Array.isArray(doc)) {
     arrays.push({ container: '(top-level)', items: doc });
   } else if (doc !== null && typeof doc === 'object') {
     for (const [key, value] of Object.entries(doc)) {
-      if (Array.isArray(value)) arrays.push({ container: key, items: value });
+      if (Array.isArray(value)) {
+        arrays.push({ container: key, items: value });
+      } else if (isObjectRow(value)) {
+        mappings.push({ container: key, entries: value });
+      }
     }
   }
   const rows = [];
@@ -131,6 +156,14 @@ export function extractRows(doc) {
       rows.push({ row: item, container, index, missingAsOf: !Object.hasOwn(item, 'as_of') });
     });
   }
+  for (const { container, entries } of mappings) {
+    const children = Object.entries(entries).filter(([, v]) => isObjectRow(v));
+    if (!children.some(([, v]) => Object.hasOwn(v, 'as_of'))) continue;
+    children.forEach(([key, item], index) => {
+      const row = Object.hasOwn(item, 'jurisdiction') ? item : { jurisdiction: key, ...item };
+      rows.push({ row, container, index, missingAsOf: !Object.hasOwn(item, 'as_of') });
+    });
+  }
   return rows;
 }
 
@@ -139,7 +172,11 @@ export function extractRows(doc) {
 // Returns { tablesScanned, rowsChecked, findings, warnings }. Pure function
 // over already-parsed data so the self-test runs entirely on its own fixtures.
 export function checkFreshness(tables, todayDate, maxAgeMonths = DEFAULT_MAX_AGE_MONTHS) {
-  const reviewCutoff = addMonthsUTC(todayDate, -maxAgeMonths);
+  // A cutoff before year 0000 predates every YYYY-MM-DD value parseDate accepts.
+  const monthsSinceYearZero = todayDate.getUTCFullYear() * 12 + todayDate.getUTCMonth();
+  const reviewCutoff = maxAgeMonths > monthsSinceYearZero
+    ? null
+    : addMonthsUTC(todayDate, -maxAgeMonths);
   const findings = [];
   const warnings = [];
   let tablesScanned = 0;
@@ -199,7 +236,7 @@ export function checkFreshness(tables, todayDate, maxAgeMonths = DEFAULT_MAX_AGE
       }
 
       // review-due: nobody has re-verified the row in maxAgeMonths.
-      if (asOf < reviewCutoff) {
+      if (reviewCutoff !== null && asOf < reviewCutoff) {
         findings.push({
           type: 'review-due', file, jurisdiction, field: 'as_of',
           detail: `as_of ${isoDay(asOf)} is older than ${maxAgeMonths} months (review cutoff ${isoDay(reviewCutoff)})`,
@@ -225,7 +262,7 @@ function loadTables(dir = TEMPLATES_DIR) {
     try {
       // CRLF-safe: normalize line endings before parsing so Windows checkouts
       // and LF checkouts see byte-identical documents.
-      doc = yaml.load(readFileSync(join(dir, file), 'utf-8').replace(/\r\n/g, '\n'));
+      doc = loadYaml(readFileSync(join(dir, file), 'utf-8').replace(/\r\n/g, '\n'));
     } catch (e) {
       parseWarnings.push({
         type: 'warning', file, jurisdiction: null, field: null,
@@ -244,10 +281,10 @@ function loadTables(dir = TEMPLATES_DIR) {
 // partially parsed or silently swallowed: months stays null (default applies)
 // and a warning entry reports the rejected value.
 function loadConfigMaxAge() {
-  const profilePath = join(CAREER_OPS, 'config/profile.yml');
+  const profilePath = getProfilePath();
   if (!existsSync(profilePath)) return { months: null, warning: null };
   try {
-    const profile = yaml.load(readFileSync(profilePath, 'utf-8'));
+    const profile = loadYaml(readFileSync(profilePath, 'utf-8'));
     if (!Object.hasOwn(profile?.table_freshness ?? {}, 'max_age_months')) {
       return { months: null, warning: null };
     }
@@ -258,7 +295,7 @@ function loadConfigMaxAge() {
         months: null,
         warning: {
           type: 'warning', file: 'config/profile.yml', jurisdiction: null, field: 'table_freshness.max_age_months',
-          detail: `invalid value ${JSON.stringify(raw)} — expected a positive integer (whole months); using default ${DEFAULT_MAX_AGE_MONTHS}`,
+          detail: `invalid value ${JSON.stringify(raw)} — expected a safe positive integer (whole months); using default ${DEFAULT_MAX_AGE_MONTHS}`,
         },
       };
     }
@@ -323,7 +360,7 @@ function runSelfTest() {
   check(today !== null, 'fixture today parses');
 
   // Fictional jurisdictions only (XX-TEST / YY-TEST, Acme-style sources).
-  const NESTED_TABLE = yaml.load([
+  const NESTED_TABLE = loadYaml([
     'covenants:',
     '  # expired: next_effective passed, row not re-verified since',
     '  - jurisdiction: "XX-TEST"',
@@ -366,32 +403,54 @@ function runSelfTest() {
     '    rule: "test missing as_of"',
   ].join('\n'));
 
-  const TOP_LEVEL_ARRAY_TABLE = yaml.load([
+  const TOP_LEVEL_ARRAY_TABLE = loadYaml([
     '- jurisdiction: "SS-TEST"',
     '  rule: "top-level-array shape"',
     '  as_of: "2026-06-25"',
   ].join('\n'));
 
-  const NOT_A_TABLE = yaml.load([
+  const NOT_A_TABLE = loadYaml([
     'states:',
     '  - name: "Evaluated"',
     '  - name: "Applied"',
     'notes: "no as_of anywhere"',
   ].join('\n'));
 
+  // Mapping-shaped row-set: a top-level key whose value is an OBJECT keyed
+  // by jurisdiction code, not an array. The jurisdiction code is the map
+  // key, not a `jurisdiction` field on the row — extractRows must
+  // synthesize it. (This shape has no real-world table consumer at present
+  // — kept as generic, self-tested discovery support for any future
+  // mapping-keyed jurisdiction table.)
+  const MAPPING_TABLE = loadYaml([
+    'jurisdictions:',
+    '  QQ-TEST:',
+    '    rule: "test mapping-shaped fresh row"',
+    '    as_of: "2026-06-20"',
+    '  PP-TEST:',
+    '    rule: "test another mapping-shaped fresh row"',
+    '    as_of: "2026-06-10"',
+  ].join('\n'));
+
   const tables = [
     { file: 'jurisdiction-fixture.yml', doc: NESTED_TABLE },
     { file: 'flat-fixture.yml', doc: TOP_LEVEL_ARRAY_TABLE },
     { file: 'states-fixture.yml', doc: NOT_A_TABLE },
+    { file: 'mapping-fixture.yml', doc: MAPPING_TABLE },
   ];
   const result = checkFreshness(tables, today, DEFAULT_MAX_AGE_MONTHS);
 
-  // Discovery: both table shapes found, non-table ignored.
-  check(result.tablesScanned === 2, `both table shapes discovered, non-table skipped (got ${result.tablesScanned})`);
+  // Discovery: all qualifying table shapes found, non-table ignored.
+  check(result.tablesScanned === 3, `all qualifying table shapes discovered, non-table skipped (got ${result.tablesScanned})`);
   check(extractRows(NESTED_TABLE).length === 8, 'nested-under-key shape: all rows in the qualifying row-set extracted (incl. the missing-as_of one)');
   check(extractRows(TOP_LEVEL_ARRAY_TABLE).length === 1, 'top-level-array shape: as_of row extracted');
   check(extractRows(NOT_A_TABLE).length === 0, 'file without as_of rows yields no rows');
-  check(result.rowsChecked === 6, `6 rows checked (2 malformed + 1 missing as_of skipped), got ${result.rowsChecked}`);
+  const mappingRows = extractRows(MAPPING_TABLE);
+  check(mappingRows.length === 2, 'mapping-shaped row-set: both keyed rows extracted');
+  check(mappingRows.every(r => typeof r.row.jurisdiction === 'string'), 'mapping-shaped rows get their jurisdiction synthesized from the map key');
+  check(mappingRows.some(r => r.row.jurisdiction === 'QQ-TEST') && mappingRows.some(r => r.row.jurisdiction === 'PP-TEST'),
+    'mapping-shaped row jurisdiction matches its map key');
+  check(result.rowsChecked === 8, `8 rows checked (2 malformed + 1 missing as_of skipped), got ${result.rowsChecked}`);
 
   // expired
   const expired = result.findings.filter(f => f.type === 'expired');
@@ -428,6 +487,15 @@ function runSelfTest() {
   check(hasExpired(result.findings) === true, 'expired finding present -> exit 1 path');
   check(hasExpired(result.findings.filter(f => f.type !== 'expired')) === false,
     'review-due alone -> exit 0 path (CI-friendly)');
+
+  // mapping-shaped row-set: freshness logic (not just extraction) applies —
+  // a stale as_of on a keyed jurisdiction row is still flagged review-due.
+  const mappingStale = checkFreshness([{
+    file: 'mapping-stale.yml',
+    doc: { jurisdictions: { 'OO-TEST': { rule: 'test stale mapping row', as_of: '2024-01-01' } } },
+  }], today, DEFAULT_MAX_AGE_MONTHS);
+  check(mappingStale.findings.some(f => f.type === 'review-due' && f.jurisdiction === 'OO-TEST'),
+    'mapping-shaped row with stale as_of is flagged review-due (freshness logic, not just extraction, covers this shape)');
 
   // boundary: today exactly == next_effective counts as expired
   const boundary = checkFreshness([{
@@ -476,7 +544,7 @@ function runSelfTest() {
     const p = join(TEMPLATES_DIR, file);
     if (!existsSync(p)) continue; // template set can evolve; only pin what ships
     let doc = null;
-    try { doc = yaml.load(readFileSync(p, 'utf-8').replace(/\r\n/g, '\n')); } catch { /* parse error = not a table either */ }
+    try { doc = loadYaml(readFileSync(p, 'utf-8').replace(/\r\n/g, '\n')); } catch { /* parse error = not a table either */ }
     check(extractRows(doc).length === 0, `existing template ${file} does not qualify as a jurisdiction table`);
   }
 
@@ -485,7 +553,19 @@ function runSelfTest() {
 }
 
 // --- Run (CLI only; guarded so the module is safely importable for tests) ---
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(import.meta.url)) {
+  validateFlags(args, KNOWN_FLAGS, USAGE, { valueFlags: VALUE_FLAGS });
+  // A value flag given as the last argument has no value. flagValue() reads
+  // that the same as an absent flag, so a trailing `--today` or
+  // `--max-age-months` ran on the local day or the configured threshold, at
+  // exit 0: `--today $DAY` with $DAY unset checked the tables as of today
+  // instead of refusing. Only the last argument can be valueless this way;
+  // `--flag=` and `--flag --other` already reach the value checks below.
+  const lastArg = args[args.length - 1];
+  if (VALUE_FLAGS.includes(lastArg)) {
+    console.error(`Error: ${lastArg} requires a value`);
+    process.exit(1);
+  }
   if (selfTestMode) {
     runSelfTest();
   }
@@ -498,7 +578,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       process.exit(1);
     }
   } else {
-    todayDate = parseDate(new Date().toISOString().slice(0, 10));
+    // LOCAL day. `expired` exits 1, so the UTC day failed CI a day early for
+    // anyone west of Greenwich and passed a stale table a day late for anyone
+    // east of it (#3070). --today still overrides for deterministic runs.
+    todayDate = parseDate(localToday());
   }
 
   // Precedence: --max-age-months flag > config table_freshness.max_age_months > default 12.
@@ -510,7 +593,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (maxAgeRaw !== null) {
     maxAgeMonths = parsePositiveInt(maxAgeRaw);
     if (maxAgeMonths === null) {
-      console.error(`Error: invalid --max-age-months value ${JSON.stringify(maxAgeRaw ?? null)} — expected a positive integer (whole months)`);
+      console.error(`Error: invalid --max-age-months value ${JSON.stringify(maxAgeRaw ?? null)} — expected a safe positive integer (whole months)`);
       process.exit(1);
     }
   } else {
